@@ -132,7 +132,13 @@ fn random_doc(rng: &mut Rng) -> String {
 }
 
 fn check(src: &str, dark: bool) -> Rendered {
-    let r = render_with(src, RenderOpts { dark });
+    let r = render_with(
+        src,
+        RenderOpts {
+            dark,
+            ..Default::default()
+        },
+    );
     let len = r.text.len();
     let boundary = |o: usize| r.text.is_char_boundary(o);
 
@@ -216,7 +222,13 @@ fn random_documents_keep_all_invariants() {
         let doc = random_doc(&mut rng);
         let a = check(&doc, i % 2 == 0);
         // rendering is deterministic (including the parallel highlighting pass)
-        let b = render_with(&doc, RenderOpts { dark: i % 2 == 0 });
+        let b = render_with(
+            &doc,
+            RenderOpts {
+                dark: i % 2 == 0,
+                ..Default::default()
+            },
+        );
         assert_eq!(a.text, b.text, "non-deterministic text for {doc:?}");
         assert_eq!(a.spans, b.spans, "non-deterministic spans for {doc:?}");
     }

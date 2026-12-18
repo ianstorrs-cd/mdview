@@ -95,7 +95,7 @@ GitHub Actions (`.github/workflows/ci.yml`):
 | `core` | `cargo fmt --check`, clippy `-D warnings`, `cargo test` for `mdcore` | required |
 | `msrv` | `mdcore` tests on the declared minimum Rust version | required |
 | `app` | clippy, unit tests and a release build of `mdview` with GTK installed | required |
-| `gui-selftests` | the three window tests under Xvfb with software rendering | **advisory** (`continue-on-error`) until proven stable on runners |
+| `gui-selftests` | the four window tests under Xvfb with software rendering | **advisory** (`continue-on-error`) until proven stable on runners |
 
 ## Contributing / hooks
 

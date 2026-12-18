@@ -16,6 +16,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     rc::Rc,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
@@ -315,7 +316,16 @@ fn make_tags(buf: &gtk::TextBuffer, base: i32) -> HashMap<Kind, gtk::TextTag> {
             .justification(gtk::Justification::Center)
             .build(),
     );
-    add(Kind::Table, mono("table"));
+    // No extra inter-line spacing, so the │ rules of wrapped table rows join up.
+    add(
+        Kind::Table,
+        gtk::TextTag::builder()
+            .name("table")
+            .family("monospace")
+            .pixels_below_lines(0)
+            .pixels_above_lines(0)
+            .build(),
+    );
     add(
         Kind::Meta,
         gtk::TextTag::builder()
@@ -562,8 +572,28 @@ fn make_pane(mode: Mode) -> Rc<Pane> {
     })
 }
 
+/// Table width (in columns) the last render was laid out for.
+static TABLE_COLS: AtomicUsize = AtomicUsize::new(0);
+/// Whether the last rendered document contains a table (only then does a resize matter).
+static HAS_TABLE: AtomicBool = AtomicBool::new(false);
+
+/// How many monospace columns fit in the text view right now (never below 20).
+fn table_cols(view: &gtk::TextView) -> usize {
+    let width = view.width() - view.left_margin() - view.right_margin();
+    if width <= 0 {
+        return 100;
+    }
+    let layout = view.create_pango_layout(Some("0"));
+    let mut font = pango::FontDescription::new();
+    font.set_family("monospace");
+    layout.set_font_description(Some(&font));
+    let ch = layout.pixel_size().0.max(1);
+    // One column of slack for the scrollbar and rounding.
+    ((width / ch) as usize).saturating_sub(2).max(20)
+}
+
 /// Parse/render on the worker thread.
-fn make_payload(text: String, mode: Mode, dark: bool) -> Payload {
+fn make_payload(text: String, mode: Mode, dark: bool, table_cols: usize) -> Payload {
     let t = Instant::now();
     match mode {
         Mode::Source => {
@@ -580,7 +610,8 @@ fn make_payload(text: String, mode: Mode, dark: bool) -> Payload {
             }
         }
         Mode::Preview => {
-            let r = mdcore::render_with(&text, mdcore::RenderOpts { dark });
+            let r = mdcore::render_with(&text, mdcore::RenderOpts { dark, table_cols });
+            HAS_TABLE.store(r.spans.iter().any(|s| s.kind == Kind::Table), Ordering::Relaxed);
             // Convert spans and link spans to char offsets together, in one sweep.
             let mut all = r.spans.clone();
             all.extend(r.links.iter().map(|(s, _)| *s));
@@ -946,6 +977,7 @@ struct Opts {
     test_reload: bool,
     test_nav: bool,
     test_theme: bool,
+    test_resize: bool,
     shot: Option<String>,
     start_mode: Mode,
 }
@@ -957,6 +989,7 @@ fn build(app: &adw::Application, opts: &Opts, t_start: Instant) {
         test_reload,
         test_nav,
         test_theme,
+        test_resize,
         shot,
         start_mode,
     } = opts.clone();
@@ -1129,7 +1162,9 @@ fn build(app: &adw::Application, opts: &Opts, t_start: Instant) {
                 };
                 let owned = (*text).clone();
                 let dark = adw::StyleManager::default().is_dark();
-                let payload = gtk::gio::spawn_blocking(move || make_payload(owned, m, dark)).await;
+                let table_cols = table_cols(&pane.view);
+                TABLE_COLS.store(table_cols, Ordering::Relaxed);
+                let payload = gtk::gio::spawn_blocking(move || make_payload(owned, m, dark, table_cols)).await;
                 let Ok(payload) = payload else {
                     eprintln!("worker thread panicked");
                     return;
@@ -1323,6 +1358,31 @@ fn build(app: &adw::Application, opts: &Opts, t_start: Instant) {
             glib::spawn_future_local(async move { go(Nav::Rerender).await });
         });
     }
+    // Tables are wrapped to the pane width, so a resize that changes the column count re-renders.
+    {
+        let go = go.clone();
+        let pp = preview.clone();
+        let current = current.clone();
+        let pending = Rc::new(Cell::new(false));
+        pp.scrolled.hadjustment().connect_page_size_notify(move |_| {
+            if pending.replace(true) {
+                return;
+            }
+            let (go, pp, pending, current) = (go.clone(), pp.clone(), pending.clone(), current.clone());
+            glib::spawn_future_local(async move {
+                glib::timeout_future(Duration::from_millis(250)).await;
+                pending.set(false);
+                let last = TABLE_COLS.load(Ordering::Relaxed);
+                if last != 0
+                    && HAS_TABLE.load(Ordering::Relaxed)
+                    && current.get() == Mode::Preview
+                    && table_cols(&pp.view) != last
+                {
+                    go(Nav::Rerender).await;
+                }
+            });
+        });
+    }
     let reload: Rc<dyn Fn() -> Fut> = {
         let go = go.clone();
         Rc::new(move || go(Nav::Reload))
@@ -1448,6 +1508,45 @@ fn build(app: &adw::Application, opts: &Opts, t_start: Instant) {
             glib::timeout_future(Duration::from_millis(500)).await;
             rep("after jump to end", m);
         };
+        if test_resize {
+            let mut ok = true;
+            let mut check = |name: &str, cond: bool| {
+                eprintln!("  {} {name}", if cond { "PASS" } else { "FAIL" });
+                ok &= cond;
+            };
+            // Widest line of the table, in characters.
+            let widest = |pp: &Pane| {
+                let b = &pp.buf;
+                let t = b.text(&b.start_iter(), &b.end_iter(), false);
+                t.lines()
+                    .filter(|l| l.contains('│') || l.contains('─'))
+                    .map(|l| l.chars().count())
+                    .max()
+                    .unwrap_or(0)
+            };
+            let settle = || glib::timeout_future(Duration::from_millis(1500));
+            settle().await;
+            let wide = widest(&pp);
+            let cols_wide = table_cols(&pp.view);
+            check("wide: table fits the pane", wide > 0 && wide <= cols_wide);
+            for (width, label) in [(420, "narrow"), (700, "medium"), (1200, "wide again")] {
+                win2.set_default_size(width, 900);
+                settle().await;
+                let cols = table_cols(&pp.view);
+                let got = widest(&pp);
+                check(
+                    &format!("{label} ({width}px, {cols} cols): table fits, {got} chars"),
+                    got > 0 && got <= cols,
+                );
+                if label == "narrow" {
+                    check("narrow: table is narrower than the wide one", got < wide);
+                }
+            }
+            check("wide again: table grew back", widest(&pp) > 50);
+            eprintln!("RESIZE SELFTEST: {}", if ok { "PASS" } else { "FAIL" });
+            app2.quit();
+            return;
+        }
         if test_theme {
             let mut ok = true;
             let mut check = |name: &str, cond: bool| {
@@ -1766,8 +1865,8 @@ async fn save_shot(win: &adw::ApplicationWindow, out: &str) {
 fn main() -> glib::ExitCode {
     let t_start = Instant::now();
     let mut path = None;
-    let (mut bench, mut test_reload, mut test_nav, mut test_theme, mut start_mode) =
-        (false, false, false, false, Mode::Preview);
+    let (mut bench, mut test_reload, mut test_nav, mut test_theme, mut test_resize, mut start_mode) =
+        (false, false, false, false, false, Mode::Preview);
     let (mut shot, mut shot_next): (Option<String>, bool) = (None, false);
     for a in std::env::args().skip(1) {
         match a.as_str() {
@@ -1775,6 +1874,7 @@ fn main() -> glib::ExitCode {
             "--test-reload" => test_reload = true,
             "--test-nav" => test_nav = true,
             "--test-theme" => test_theme = true,
+            "--test-resize" => test_resize = true,
             "--source" => start_mode = Mode::Source,
             "--shot" => shot_next = true,
             _ if shot_next => {
@@ -1786,7 +1886,7 @@ fn main() -> glib::ExitCode {
     }
     let Some(path) = path else {
         eprintln!(
-            "usage: mdview [--bench] [--source] [--shot OUT.png] [--test-reload|--test-nav|--test-theme] FILE.md"
+            "usage: mdview [--bench] [--source] [--shot OUT.png] [--test-reload|--test-nav|--test-theme|--test-resize] FILE.md"
         );
         std::process::exit(2)
     };
@@ -1796,6 +1896,7 @@ fn main() -> glib::ExitCode {
         test_reload,
         test_nav,
         test_theme,
+        test_resize,
         shot,
         start_mode,
     };

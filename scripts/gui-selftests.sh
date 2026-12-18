@@ -38,6 +38,7 @@ run() { # run NAME DIR ARGS...   (NAME is the prefix of the "<NAME> SELFTEST: PA
 run NAV nav --test-nav a.md
 run RELOAD reload --test-reload sample.md
 run THEME theme --test-theme parity.md
+run RESIZE resize --test-resize table.md
 
 if [ "$failed" -eq 0 ]; then echo "all GUI self-tests passed"; else echo "GUI self-tests FAILED"; fi
 exit "$failed"

@@ -2,7 +2,13 @@ use std::time::Instant;
 
 fn probe(name: &str, src: &str) {
     let t = Instant::now();
-    let r = mdcore::render_with(src, mdcore::RenderOpts { dark: true });
+    let r = mdcore::render_with(
+        src,
+        mdcore::RenderOpts {
+            dark: true,
+            ..Default::default()
+        },
+    );
     let ms = t.elapsed().as_secs_f64() * 1e3;
     let svg_bytes: usize = r
         .images

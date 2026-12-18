@@ -18,6 +18,8 @@ use std::collections::HashMap;
 pub struct RenderOpts {
     /// Dark colour scheme: picks highlighting/diagram/math colours.
     pub dark: bool,
+    /// Width in monospace columns available to tables; `0` means the default.
+    pub table_cols: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -212,6 +214,58 @@ fn parallel_map<T: Sync, U: Send, F: Fn(&T) -> U + Sync>(items: &[T], f: F) -> V
         .into_iter()
         .map(|m| m.into_inner().unwrap().expect("every slot filled"))
         .collect()
+}
+
+/// Total character width a rendered table may occupy before its cells wrap.
+const MAX_TABLE_WIDTH: usize = 100;
+const MIN_COL_WIDTH: usize = 8;
+
+/// Narrow the widest columns one character at a time until the table fits `max` columns.
+fn shrink_columns(w: &mut [usize], max: usize) {
+    let seps = 3 * w.len().saturating_sub(1);
+    while w.iter().sum::<usize>() + seps > max {
+        let Some((i, &widest)) = w.iter().enumerate().max_by_key(|&(_, &x)| x) else {
+            return;
+        };
+        if widest <= MIN_COL_WIDTH {
+            return;
+        }
+        w[i] -= 1;
+    }
+}
+
+/// Word-wrap `text` to `width` characters; words longer than `width` are split.
+fn wrap_cell(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    for para in text.split('\n') {
+        let mut cur = String::new();
+        let mut len = 0;
+        for word in para.split_whitespace() {
+            let mut word: Vec<char> = word.chars().collect();
+            loop {
+                let sep = usize::from(len > 0);
+                if len + sep + word.len() <= width {
+                    if sep == 1 {
+                        cur.push(' ');
+                    }
+                    cur.extend(word.iter());
+                    len += sep + word.len();
+                    break;
+                }
+                if len > 0 {
+                    lines.push(std::mem::take(&mut cur));
+                    len = 0;
+                } else {
+                    let rest = word.split_off(width);
+                    lines.push(word.iter().collect());
+                    word = rest;
+                }
+            }
+        }
+        lines.push(cur);
+    }
+    lines
 }
 
 // ---------------------------------------------------------------- renderer state
@@ -532,18 +586,47 @@ impl R {
                 w[i] = w[i].max(c.chars().count());
             }
         }
+        let max = if self.opts.table_cols == 0 {
+            MAX_TABLE_WIDTH
+        } else {
+            self.opts.table_cols
+        };
+        shrink_columns(&mut w, max);
+        // Wrap every cell ourselves so the text view never has to wrap a table row.
+        let wrapped: Vec<Vec<Vec<String>>> = t
+            .rows
+            .iter()
+            .map(|r| {
+                (0..cols)
+                    .map(|i| wrap_cell(r.get(i).map(String::as_str).unwrap_or(""), w[i]))
+                    .collect()
+            })
+            .collect();
+        let multiline = wrapped.iter().any(|r| r.iter().any(|c| c.len() > 1));
+        let rule = |out: &mut String, w: &[usize]| {
+            for (i, &width) in w.iter().enumerate() {
+                out.extend(std::iter::repeat_n('─', width));
+                if i + 1 < cols {
+                    out.push_str("─┼─");
+                }
+            }
+        };
         self.block_start();
         let start = self.out.len();
-        for (ri, r) in t.rows.iter().enumerate() {
+        for (ri, r) in wrapped.iter().enumerate() {
             let row_start = self.out.len();
-            for (i, &width) in w.iter().enumerate() {
-                let c = r.get(i).map(String::as_str).unwrap_or("");
-                self.out.push_str(c);
-                for _ in c.chars().count()..width {
-                    self.out.push(' ');
+            let height = r.iter().map(Vec::len).max().unwrap_or(1);
+            for line in 0..height {
+                for (i, &width) in w.iter().enumerate() {
+                    let c = r[i].get(line).map(String::as_str).unwrap_or("");
+                    self.out.push_str(c);
+                    self.out.extend(std::iter::repeat_n(' ', width - c.chars().count()));
+                    if i + 1 < cols {
+                        self.out.push_str(" │ ");
+                    }
                 }
-                if i + 1 < cols {
-                    self.out.push_str(" │ ");
+                if line + 1 < height {
+                    self.nl();
                 }
             }
             if ri < t.header_rows {
@@ -554,15 +637,9 @@ impl R {
                 });
             }
             self.nl();
-            if ri + 1 == t.header_rows {
-                for (i, &width) in w.iter().enumerate() {
-                    for _ in 0..width {
-                        self.out.push('─');
-                    }
-                    if i + 1 < cols {
-                        self.out.push_str("─┼─");
-                    }
-                }
+            let last = ri + 1 == wrapped.len();
+            if !last && (ri + 1 == t.header_rows || multiline) {
+                rule(&mut self.out, &w);
                 self.nl();
             }
         }
@@ -1166,6 +1243,29 @@ mod tests {
     }
 
     #[test]
+    fn wide_table_wraps_cells_within_width() {
+        let long = "word ".repeat(60);
+        let src = format!("| A | B |\n|---|---|\n| short | {long} |\n| x | y |\n");
+        let r = render(&src);
+        for line in r.text.lines() {
+            assert!(line.chars().count() <= MAX_TABLE_WIDTH, "line too wide: {line:?}");
+        }
+        assert!(r.text.matches("word").count() == 60, "no text lost");
+        assert_eq!(wrap_cell("abcdefghij", 4), ["abcd", "efgh", "ij"]);
+        for cols in [30, 45, 60, 140] {
+            let r = render_with(
+                &src,
+                RenderOpts {
+                    table_cols: cols,
+                    ..Default::default()
+                },
+            );
+            assert!(r.text.lines().all(|l| l.chars().count() <= cols), "cols={cols}");
+            assert_eq!(r.text.matches("word").count(), 60);
+        }
+    }
+
+    #[test]
     fn table_is_aligned() {
         let r = render("| a | bbb |\n|---|---|\n| 1 | 2 |\n");
         let lines: Vec<&str> = r.text.lines().collect();
@@ -1252,8 +1352,20 @@ mod tests {
         assert!(!r.spans.iter().any(|s| matches!(s.kind, Kind::Syn(_))));
         let src = "```rust\nfn f() {}\n```\n";
         let (d, l) = (
-            render_with(src, RenderOpts { dark: true }),
-            render_with(src, RenderOpts { dark: false }),
+            render_with(
+                src,
+                RenderOpts {
+                    dark: true,
+                    ..Default::default()
+                },
+            ),
+            render_with(
+                src,
+                RenderOpts {
+                    dark: false,
+                    ..Default::default()
+                },
+            ),
         );
         assert_ne!(d.palette, l.palette);
     }
@@ -1399,7 +1511,16 @@ mod tests {
     #[test]
     fn math_colour_follows_theme_and_bad_math_falls_back_to_source() {
         let src = "$x^2$\n";
-        let get = |dark| match &render_with(src, RenderOpts { dark }).images[0].source {
+        let get = |dark| match &render_with(
+            src,
+            RenderOpts {
+                dark,
+                ..Default::default()
+            },
+        )
+        .images[0]
+            .source
+        {
             ImageSource::Svg { svg, .. } => svg.clone(),
             _ => panic!(),
         };
@@ -1519,7 +1640,16 @@ mod tests {
     #[test]
     fn mermaid_theme_follows_dark_flag() {
         let src = "```mermaid\nflowchart LR\n  A --> B\n```\n";
-        let svg = |dark| match &render_with(src, RenderOpts { dark }).images[0].source {
+        let svg = |dark| match &render_with(
+            src,
+            RenderOpts {
+                dark,
+                ..Default::default()
+            },
+        )
+        .images[0]
+            .source
+        {
             ImageSource::Svg { svg, .. } => svg.clone(),
             _ => panic!(),
         };
