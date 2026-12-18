@@ -39,7 +39,8 @@ belongs to the source view only.
 * Links with other schemes (`javascript:`, `file:`, …), missing files and non-document files
   are refused (see `mdcore::links`).
 * `<details>` is always shown expanded; HTML tables are plain text columns; Markdown tables are
-  aligned monospace text without inline formatting.
+  monospace text wrapped to the pane width (and re-wrapped on resize); cells keep bold, italic,
+  code, strikethrough and links, but not images or rendered math.
 * Generated images are drawn at 1x (soft on HiDPI).
 * Math and Mermaid coverage is whatever the (young) crates support; failures fall back to
   showing the source. Inputs are size-capped so a document cannot hang the viewer.

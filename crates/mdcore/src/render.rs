@@ -234,52 +234,98 @@ fn shrink_columns(w: &mut [usize], max: usize) {
     }
 }
 
+/// One wrapped line of a cell: each entry is the index of a source character, or `None`
+/// for a space inserted between words.
+type Line = Vec<Option<usize>>;
+
+fn r_spans(row: &[Cell], i: usize) -> &[CellSpan] {
+    row.get(i).map_or(&[], |c| c.spans.as_slice())
+}
+
 /// Word-wrap `text` to `width` characters; words longer than `width` are split.
-fn wrap_cell(text: &str, width: usize) -> Vec<String> {
+/// Whitespace runs collapse to one space; `\n` forces a break.
+fn wrap_cell(text: &[char], width: usize) -> Vec<Line> {
     let width = width.max(1);
-    let mut lines = Vec::new();
-    for para in text.split('\n') {
-        let mut cur = String::new();
-        let mut len = 0;
-        for word in para.split_whitespace() {
-            let mut word: Vec<char> = word.chars().collect();
-            loop {
-                let sep = usize::from(len > 0);
-                if len + sep + word.len() <= width {
-                    if sep == 1 {
-                        cur.push(' ');
-                    }
-                    cur.extend(word.iter());
-                    len += sep + word.len();
-                    break;
+    // Split into words (as source indices); `None` marks a forced break.
+    let mut words: Vec<Option<Vec<usize>>> = Vec::new();
+    let mut cur: Vec<usize> = Vec::new();
+    for (i, &ch) in text.iter().enumerate() {
+        if ch == '\n' || ch.is_whitespace() {
+            if !cur.is_empty() {
+                words.push(Some(std::mem::take(&mut cur)));
+            }
+            if ch == '\n' {
+                words.push(None);
+            }
+        } else {
+            cur.push(i);
+        }
+    }
+    if !cur.is_empty() {
+        words.push(Some(cur));
+    }
+    let mut lines: Vec<Line> = Vec::new();
+    let mut line: Line = Vec::new();
+    for word in words {
+        let Some(mut word) = word else {
+            lines.push(std::mem::take(&mut line));
+            continue;
+        };
+        loop {
+            let sep = usize::from(!line.is_empty());
+            if line.len() + sep + word.len() <= width {
+                if sep == 1 {
+                    line.push(None);
                 }
-                if len > 0 {
-                    lines.push(std::mem::take(&mut cur));
-                    len = 0;
-                } else {
-                    let rest = word.split_off(width);
-                    lines.push(word.iter().collect());
-                    word = rest;
-                }
+                line.extend(word.iter().map(|&k| Some(k)));
+                break;
+            }
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            } else {
+                let rest = word.split_off(width);
+                lines.push(word.iter().map(|&k| Some(k)).collect());
+                word = rest;
             }
         }
-        lines.push(cur);
     }
+    lines.push(line);
     lines
 }
 
 // ---------------------------------------------------------------- renderer state
 
+/// Inline styling inside a table cell; offsets are in characters of the cell text.
+struct CellSpan {
+    start: usize,
+    end: usize,
+    kind: Kind,
+    url: Option<String>,
+}
+
+#[derive(Default)]
+struct Cell {
+    text: String,
+    spans: Vec<CellSpan>,
+}
+
 struct Table {
-    rows: Vec<Vec<String>>,
-    row: Vec<String>,
-    cell: String,
+    rows: Vec<Vec<Cell>>,
+    row: Vec<Cell>,
+    cell: Cell,
     header_rows: usize,
 }
+
+/// Most styled spans kept per table cell (guards against pathological nesting).
+const MAX_CELL_SPANS: usize = 64;
+
+/// An open Markdown inline: start position, whether that is in cell coordinates, style, link.
+type Frame = (usize, bool, Kind, Option<String>);
 
 struct HFrame {
     name: String,
     start: usize,
+    in_cell: bool,
     kind: Option<Kind>,
     url: Option<String>,
 }
@@ -290,7 +336,7 @@ struct R {
     spans: Vec<Span>,
     links: Vec<(Span, String)>,
     /// Open Markdown spans. `None` where styling is suppressed (inside tables).
-    frames: Vec<Option<(usize, Kind, Option<String>)>>,
+    frames: Vec<Option<Frame>>,
     lists: Vec<Option<u64>>, // ordered counter per open list
     item_starts: Vec<usize>,
     quote_starts: Vec<(usize, Option<u8>)>, // (start, alert kind)
@@ -378,7 +424,7 @@ impl R {
             return;
         }
         match &mut self.table {
-            Some(t) => t.cell.push_str(s),
+            Some(t) => t.cell.text.push_str(s),
             None => {
                 if s.is_empty() {
                     return;
@@ -452,28 +498,44 @@ impl R {
         }
     }
 
-    fn open(&mut self, kind: Kind, url: Option<String>) {
-        let f = if self.table.is_some() {
-            None
+    /// Current position for span bookkeeping: characters into the open table cell, or
+    /// bytes into the output when outside a table.
+    fn pos(&self) -> usize {
+        match &self.table {
+            Some(t) => t.cell.text.chars().count(),
+            None => self.out.len(),
+        }
+    }
+
+    /// Record a styled span (and link target) from `start` to the current position.
+    /// `in_cell` says which coordinate system `start` is in; a span that was opened inside
+    /// a table cell and closed outside it (or vice versa) cannot be placed and is dropped.
+    fn finish_span(&mut self, start: usize, in_cell: bool, kind: Kind, url: Option<String>) {
+        let end = self.pos();
+        if start >= end || in_cell != self.table.is_some() {
+            return;
+        }
+        if let Some(t) = &mut self.table {
+            if t.cell.spans.len() < MAX_CELL_SPANS {
+                t.cell.spans.push(CellSpan { start, end, kind, url });
+            }
         } else {
-            Some((self.out.len(), kind, url))
-        };
-        self.frames.push(f);
+            let sp = Span { start, end, kind };
+            self.spans.push(sp);
+            if let Some(u) = url {
+                self.links.push((sp, u));
+            }
+        }
+    }
+
+    fn open(&mut self, kind: Kind, url: Option<String>) {
+        let start = self.pos();
+        self.frames.push(Some((start, self.table.is_some(), kind, url)));
     }
 
     fn close(&mut self) {
-        if let Some(Some((start, kind, url))) = self.frames.pop() {
-            let sp = Span {
-                start,
-                end: self.out.len(),
-                kind,
-            };
-            if start < sp.end {
-                self.spans.push(sp);
-                if let Some(u) = url {
-                    self.links.push((sp, u));
-                }
-            }
+        if let Some(Some((start, in_cell, kind, url))) = self.frames.pop() {
+            self.finish_span(start, in_cell, kind, url);
         }
     }
 
@@ -583,7 +645,7 @@ impl R {
         let mut w = vec![0usize; cols];
         for r in &t.rows {
             for (i, c) in r.iter().enumerate() {
-                w[i] = w[i].max(c.chars().count());
+                w[i] = w[i].max(c.text.chars().count());
             }
         }
         let max = if self.opts.table_cols == 0 {
@@ -593,14 +655,19 @@ impl R {
         };
         shrink_columns(&mut w, max);
         // Wrap every cell ourselves so the text view never has to wrap a table row.
-        let wrapped: Vec<Vec<Vec<String>>> = t
+        let empty = Cell::default();
+        let chars: Vec<Vec<Vec<char>>> = t
             .rows
             .iter()
             .map(|r| {
                 (0..cols)
-                    .map(|i| wrap_cell(r.get(i).map(String::as_str).unwrap_or(""), w[i]))
+                    .map(|i| r.get(i).unwrap_or(&empty).text.chars().collect())
                     .collect()
             })
+            .collect();
+        let wrapped: Vec<Vec<Vec<Line>>> = chars
+            .iter()
+            .map(|r| r.iter().enumerate().map(|(i, c)| wrap_cell(c, w[i])).collect())
             .collect();
         let multiline = wrapped.iter().any(|r| r.iter().any(|c| c.len() > 1));
         let rule = |out: &mut String, w: &[usize]| {
@@ -616,16 +683,45 @@ impl R {
         for (ri, r) in wrapped.iter().enumerate() {
             let row_start = self.out.len();
             let height = r.iter().map(Vec::len).max().unwrap_or(1);
-            for line in 0..height {
+            for li in 0..height {
                 for (i, &width) in w.iter().enumerate() {
-                    let c = r[i].get(line).map(String::as_str).unwrap_or("");
-                    self.out.push_str(c);
-                    self.out.extend(std::iter::repeat_n(' ', width - c.chars().count()));
+                    let mut used = 0;
+                    if let Some(line) = r[i].get(li) {
+                        used = line.len();
+                        // Byte offset in `out` of every character of this line, plus the end.
+                        let mut offs = Vec::with_capacity(line.len() + 1);
+                        for e in line {
+                            offs.push(self.out.len());
+                            self.out.push(e.map_or(' ', |k| chars[ri][i][k]));
+                        }
+                        offs.push(self.out.len());
+                        let spans = r_spans(&t.rows[ri], i);
+                        for cs in spans {
+                            let first = line
+                                .iter()
+                                .position(|e| e.is_some_and(|k| (cs.start..cs.end).contains(&k)));
+                            let last = line
+                                .iter()
+                                .rposition(|e| e.is_some_and(|k| (cs.start..cs.end).contains(&k)));
+                            if let (Some(f), Some(l)) = (first, last) {
+                                let sp = Span {
+                                    start: offs[f],
+                                    end: offs[l + 1],
+                                    kind: cs.kind,
+                                };
+                                self.spans.push(sp);
+                                if let Some(u) = &cs.url {
+                                    self.links.push((sp, u.clone()));
+                                }
+                            }
+                        }
+                    }
+                    self.out.extend(std::iter::repeat_n(' ', width - used));
                     if i + 1 < cols {
                         self.out.push_str(" │ ");
                     }
                 }
-                if line + 1 < height {
+                if li + 1 < height {
                     self.nl();
                 }
             }
@@ -714,7 +810,8 @@ impl R {
     fn hpush(&mut self, name: &str, kind: Option<Kind>, url: Option<String>) {
         self.hstack.push(HFrame {
             name: name.to_string(),
-            start: self.out.len(),
+            start: self.pos(),
+            in_cell: self.table.is_some(),
             kind,
             url,
         });
@@ -727,18 +824,8 @@ impl R {
         };
         while self.hstack.len() > i {
             let f = self.hstack.pop().unwrap();
-            if let Some(kind) = f.kind
-                && f.start < self.out.len()
-            {
-                let sp = Span {
-                    start: f.start,
-                    end: self.out.len(),
-                    kind,
-                };
-                self.spans.push(sp);
-                if let Some(u) = f.url {
-                    self.links.push((sp, u));
-                }
+            if let Some(kind) = f.kind {
+                self.finish_span(f.start, f.in_cell, kind, f.url);
             }
         }
         true
@@ -768,18 +855,10 @@ impl R {
                     self.placeholder(ImageSource::File(src), alt);
                 } else if !src.is_empty() {
                     // Remote image: shown as a link to it (never fetched silently).
-                    let s = self.out.len();
+                    let s = self.pos();
                     let label = if alt.is_empty() { "image".to_string() } else { alt };
                     self.push(&label);
-                    if s < self.out.len() && self.table.is_none() {
-                        let sp = Span {
-                            start: s,
-                            end: self.out.len(),
-                            kind: Kind::Link,
-                        };
-                        self.spans.push(sp);
-                        self.links.push((sp, src));
-                    }
+                    self.finish_span(s, self.table.is_some(), Kind::Link, Some(src));
                 } else if !alt.is_empty() {
                     self.push(&alt);
                 }
@@ -902,7 +981,7 @@ impl R {
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 self.hclose("h-center");
                 // anchor for html headings too, so `#id` links to them work
-                if let Some(f) = self.hstack.iter().rev().find(|f| f.name == name) {
+                if let Some(f) = self.hstack.iter().rev().find(|f| f.name == name && !f.in_cell) {
                     let start = f.start;
                     self.add_anchor(start);
                 }
@@ -1033,7 +1112,7 @@ pub fn render_with(src: &str, opts: RenderOpts) -> Rendered {
                     r.table = Some(Table {
                         rows: vec![],
                         row: vec![],
-                        cell: String::new(),
+                        cell: Cell::default(),
                         header_rows: 0,
                     });
                 }
@@ -1042,7 +1121,7 @@ pub fn render_with(src: &str, opts: RenderOpts) -> Rendered {
             Event::End(end) => match end {
                 TagEnd::Paragraph => r.end_block(),
                 TagEnd::Heading(_) => {
-                    if let Some(Some((start, _, _))) = r.frames.last() {
+                    if let Some(Some((start, false, _, _))) = r.frames.last() {
                         let start = *start;
                         r.add_anchor(start);
                     }
@@ -1243,6 +1322,61 @@ mod tests {
     }
 
     #[test]
+    fn table_cells_keep_bold_italic_code_and_links() {
+        let src = "| H | B |\n|---|---|\n| **bold** and `code` | see [the docs](https://example.com/x) now |\n";
+        let r = render(src);
+        let text_of = |sp: &Span| r.text[sp.start..sp.end].to_string();
+        let of_kind = |k: Kind| r.spans.iter().filter(|s| s.kind == k).map(&text_of).collect::<Vec<_>>();
+        assert_eq!(of_kind(Kind::Code), ["code"]);
+        assert!(of_kind(Kind::Bold).contains(&"bold".to_string()));
+        assert_eq!(r.links.len(), 1);
+        assert_eq!(r.links[0].1, "https://example.com/x");
+        assert_eq!(text_of(&r.links[0].0), "the docs");
+    }
+
+    #[test]
+    fn styled_spans_survive_wrapping() {
+        // A link long enough to wrap: every piece must be a link span and no text may leak.
+        let src = "| H | B |\n|---|---|\n| a | start [one two three four five six seven](https://e.com/) end |\n";
+        for cols in [20, 30, 100] {
+            let r = render_with(
+                src,
+                RenderOpts {
+                    table_cols: cols,
+                    ..Default::default()
+                },
+            );
+            assert!(!r.links.is_empty(), "cols={cols}");
+            let linked: Vec<String> = r
+                .links
+                .iter()
+                .map(|(s, _)| r.text[s.start..s.end].to_string())
+                .collect();
+            let joined = linked.join(" ");
+            for w in ["one", "two", "three", "four", "five", "six", "seven"] {
+                assert!(joined.contains(w), "cols={cols}: {w} not linked in {linked:?}");
+            }
+            assert!(
+                !joined.contains("start") && !joined.contains("end"),
+                "cols={cols}: {linked:?}"
+            );
+            assert!(r.links.iter().all(|(_, u)| u == "https://e.com/"));
+        }
+    }
+
+    #[test]
+    fn html_inline_in_table_cell() {
+        let r = render("| A |\n|---|\n| <b>hi</b> <a href=\"https://e.com/\">go</a> |\n");
+        assert!(
+            r.spans
+                .iter()
+                .any(|s| s.kind == Kind::Bold && &r.text[s.start..s.end] == "hi")
+        );
+        assert_eq!(r.links.len(), 1);
+        assert_eq!(&r.text[r.links[0].0.start..r.links[0].0.end], "go");
+    }
+
+    #[test]
     fn wide_table_wraps_cells_within_width() {
         let long = "word ".repeat(60);
         let src = format!("| A | B |\n|---|---|\n| short | {long} |\n| x | y |\n");
@@ -1251,7 +1385,15 @@ mod tests {
             assert!(line.chars().count() <= MAX_TABLE_WIDTH, "line too wide: {line:?}");
         }
         assert!(r.text.matches("word").count() == 60, "no text lost");
-        assert_eq!(wrap_cell("abcdefghij", 4), ["abcd", "efgh", "ij"]);
+        let txt = |s: &str, w| {
+            let c: Vec<char> = s.chars().collect();
+            wrap_cell(&c, w)
+                .iter()
+                .map(|l| l.iter().map(|e| e.map_or(' ', |k| c[k])).collect::<String>())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(txt("abcdefghij", 4), ["abcd", "efgh", "ij"]);
+        assert_eq!(txt("aa  bb\ncc", 5), ["aa bb", "cc"]);
         for cols in [30, 45, 60, 140] {
             let r = render_with(
                 &src,

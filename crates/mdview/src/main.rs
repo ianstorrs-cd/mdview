@@ -1538,6 +1538,8 @@ fn build(app: &adw::Application, opts: &Opts, t_start: Instant) {
                     &format!("{label} ({width}px, {cols} cols): table fits, {got} chars"),
                     got > 0 && got <= cols,
                 );
+                let has_link = pp.links.borrow().iter().any(|(_, u)| u == "https://example.com/docs");
+                check(&format!("{label}: link inside the table is still a link"), has_link);
                 if label == "narrow" {
                     check("narrow: table is narrower than the wide one", got < wide);
                 }
