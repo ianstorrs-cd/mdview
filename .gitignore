@@ -1,0 +1,6 @@
+/target
+# editor / OS noise
+*.swp
+.DS_Store
+# local screenshots from `mdview --shot`
+/*.png
