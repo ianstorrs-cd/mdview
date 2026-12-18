@@ -11,3 +11,7 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # Its refs are Rust release names, so Dependabot reads them as action versions and
+      # proposes toolchains that do not exist. Toolchains are chosen via `with: toolchain`.
+      - dependency-name: "dtolnay/rust-toolchain"
