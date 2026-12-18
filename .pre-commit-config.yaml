@@ -1,0 +1,60 @@
+# Install once:   pip install pre-commit && pre-commit install
+# (installs the pre-commit, pre-push and commit-msg hooks below)
+# Run everything: pre-commit run --all-files
+default_install_hook_types: [pre-commit, pre-push, commit-msg]
+# Hooks run on commit unless they name their own stage (cargo-test: pre-push, policy: commit-msg).
+default_stages: [pre-commit]
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+        exclude: ^(crates/mdview/tests/fixtures/|LICENSE-)
+      - id: end-of-file-fixer
+        exclude: ^(crates/mdview/tests/fixtures/|LICENSE-)
+      - id: mixed-line-ending
+        args: [--fix=lf]
+        exclude: ^crates/mdview/tests/fixtures/
+      - id: check-yaml
+      - id: check-toml
+      - id: check-merge-conflict
+      - id: check-added-large-files
+        args: [--maxkb=500]
+
+  - repo: local
+    hooks:
+      - id: cargo-fmt
+        name: cargo fmt --check
+        entry: cargo fmt --all -- --check
+        language: system
+        types: [rust]
+        pass_filenames: false
+
+      - id: cargo-clippy
+        name: cargo clippy -D warnings
+        entry: cargo clippy --workspace --all-targets -- -D warnings
+        language: system
+        types: [rust]
+        pass_filenames: false
+
+      # Slower, so it runs on push rather than on every commit.
+      - id: cargo-test
+        name: cargo test
+        entry: cargo test --workspace
+        language: system
+        types: [rust]
+        pass_filenames: false
+        stages: [pre-push]
+
+      - id: no-personal-paths
+        name: no personal home-directory paths
+        entry: scripts/check-no-personal-paths.sh
+        language: script
+        exclude: ^(Cargo\.lock|scripts/check-no-personal-paths\.sh)$
+
+      - id: commit-message-policy
+        name: commit message policy
+        entry: scripts/check-commit-msg.sh
+        language: script
+        stages: [commit-msg]

@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # The GUI-free core: needs no system libraries, so it is the fast, required gate.
+  core:
+    name: mdcore (fmt, clippy, tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked -p mdcore --all-targets -- -D warnings
+      - run: cargo test --locked -p mdcore
+
+  # The crate declares rust-version = 1.91: make sure it really builds and tests there.
+  msrv:
+    name: mdcore on the minimum Rust version
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.91.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p mdcore
+
+  # The GTK app: lint, build and the unit tests that need no display.
+  app:
+    name: mdview (clippy, build, unit tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install GTK development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked --release -p mdview
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mdview-linux
+          path: target/release/mdview
+          if-no-files-found: error
+          retention-days: 3
+
+  # Window-driving self-tests (nav, reload, theme) under a virtual display.
+  # Software rendering on a CI runner is unproven, so this job is advisory for now:
+  # it reports but cannot fail the workflow. Promote it by deleting `continue-on-error`.
+  gui-selftests:
+    name: GUI self-tests (Xvfb, advisory)
+    needs: app
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install runtime libraries and a virtual display
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-1 libadwaita-1-0 librsvg2-common xvfb xauth \
+            fonts-dejavu-core adwaita-icon-theme dbus-x11
+      - uses: actions/download-artifact@v8
+        with:
+          name: mdview-linux
+          path: target/release
+      - name: Run the self-tests
+        env:
+          GDK_BACKEND: x11
+          GSK_RENDERER: cairo
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          NO_AT_BRIDGE: "1"
+        run: |
+          chmod +x target/release/mdview
+          xvfb-run -a -s "-screen 0 1280x1024x24" \
+            dbus-run-session -- scripts/gui-selftests.sh target/release/mdview
